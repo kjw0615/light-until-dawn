@@ -1,5 +1,9 @@
 import Decimal from 'decimal.js'
-import { rules as defaultRules, type PermanentUpgradeId, type Rules, type RunUpgradeId, type UpgradeRule } from '../data/rules'
+import { rules as defaultRules, type PermanentUpgradeId, type RunUpgradeId, type UpgradeRule } from '../data/rules'
+import { createPlayer, createResources, getBagCapacity, interact as interactWorld, respawnResources,
+  type Interaction, type PlayerState, type Resources } from './world'
+
+export { stepMovement } from './world'
 
 export type Phase = 'running' | 'awaitingRestart' | 'ended'
 export type Levels<Id extends string> = Readonly<Partial<Record<Id, number>>>
@@ -16,21 +20,24 @@ export interface GameState {
   readonly durationMs: number
   readonly light: Decimal
   readonly totalLight: Decimal
-  readonly lastCollectMs: number | null
-  readonly upgrades: Levels<RunUpgradeId>
+  readonly player: PlayerState
+  readonly resources: Resources
+  // Read compatibility for the M1 ending screen while the UI is being replaced.
+  readonly upgrades: Levels<RunUpgradeId | 'fisher_contract'>
   readonly meta: MetaState
 }
 
 export type Command =
-  | { type: 'collect' }
+  | ({ type: 'interact' } & Interaction)
+  | { type: 'collect' } // M1 input is accepted as a no-op while the renderer is being replaced.
   | { type: 'buyUpgrade'; id: RunUpgradeId }
   | { type: 'buyPermanent'; id: PermanentUpgradeId }
   | { type: 'buyEnding'; id?: 'ending_lantern_of_dawn' }
   | { type: 'startRun' }
 
 export type GameEvent =
-  | { type: 'collected'; amount: Decimal }
-  | { type: 'upgradePurchased'; id: RunUpgradeId | PermanentUpgradeId }
+  | { type: 'collected' | 'pumped' | 'deposited'; entityId: Interaction['entityId']; amount: Decimal }
+  | { type: 'upgradePurchased'; id: RunUpgradeId | PermanentUpgradeId | 'fisher_contract' }
   | { type: 'stormWarning' }
   | { type: 'runExpired'; runId: number; fragments: Decimal }
   | { type: 'runStarted'; runId: number }
@@ -49,15 +56,15 @@ export function createRun(
   rules = defaultRules,
   runId = 1,
 ): GameState {
-  const upgrades = level(meta.upgrades, 'first_assistant') ? { assistant_tom: 1 } : {}
+  const upgrades = {}
   return {
     phase: 'running', runId, elapsedMs: 0,
     durationMs: Math.min(rules.timer.maxMs,
       rules.timer.baseMs + level(meta.upgrades, 'clockwork') * rules.timer.clockworkMs),
-    light: Decimal.min(rules.economy.baseCapacity,
-      new Decimal(rules.economy.reservePerLevel).mul(level(meta.upgrades, 'reserve'))),
+    light: new Decimal(rules.economy.reservePerLevel).mul(level(meta.upgrades, 'reserve')),
     totalLight: new Decimal(0),
-    lastCollectMs: null,
+    player: createPlayer({ upgrades, meta }, rules),
+    resources: createResources(),
     upgrades,
     meta,
   }
@@ -67,25 +74,12 @@ export function getRemainingMs(state: GameState): number {
   return Math.max(0, state.durationMs - state.elapsedMs)
 }
 
-export function getCapacity(state: GameState, rules = defaultRules): Decimal {
-  return new Decimal(rules.economy.baseCapacity)
-    .mul(new Decimal(rules.economy.capacitorBonus).mul(level(state.upgrades, 'light_capacitor')).plus(1))
-}
+/** Compatibility for the M1 HUD. The storage limit is the bag capacity. */
+export const getCapacity = getBagCapacity
 
-function lensMultiplier(state: GameState, rules: Rules): Decimal {
-  const lens = level(state.upgrades, 'lens_polish')
-  return new Decimal(rules.economy.lensBonus).mul(lens).plus(1)
-    .mul(new Decimal('1.5').pow(Math.floor(lens / 10)))
-}
-
-export function getProductionRate(state: GameState, rules = defaultRules): Decimal {
-  const { economy } = rules
-  const helpers = new Decimal(economy.assistantRate).mul(level(state.upgrades, 'assistant_tom'))
-    .plus(new Decimal(economy.fisherRate).mul(Math.floor(level(state.upgrades, 'fisher_contract') / economy.fisherMilestone)))
-    .mul(new Decimal(economy.capacitorBonus).mul(level(state.upgrades, 'light_capacitor')).plus(1))
-  return new Decimal(economy.baseLightPerSecond).plus(helpers)
-    .mul(new Decimal(economy.assistantMultiplier).pow(level(state.meta.upgrades, 'village_memory')))
-    .mul(lensMultiplier(state, rules))
+/** Compatibility for the M1 HUD. Light is earned by explicit interactions. */
+export function getProductionRate(_state: GameState): Decimal {
+  return new Decimal(0)
 }
 
 export function getUpgradeCost(id: RunUpgradeId | PermanentUpgradeId, currentLevel: number, rules = defaultRules): Decimal {
@@ -96,35 +90,47 @@ export function getUpgradeCost(id: RunUpgradeId | PermanentUpgradeId, currentLev
   return new Decimal(rule.baseCost).mul(new Decimal(rule.costGrowth).pow(currentLevel)).ceil()
 }
 
-function addLight(state: GameState, amount: Decimal, rules: Rules): GameState {
-  const light = Decimal.min(getCapacity(state, rules), state.light.plus(amount))
-  return { ...state, light, totalLight: state.totalLight.plus(light.minus(state.light)) }
-}
-
-function getReward(state: GameState, rules: Rules): Decimal {
-  const threshold = ['10000', '100000', '1000000'].filter(value => state.totalLight.gte(value)).length
-  return new Decimal(1 + threshold)
+function getReward(state: GameState, rules: typeof defaultRules): Decimal {
+  const thresholds = ['10000', '100000', '1000000'].filter(value => state.totalLight.gte(value)).length
+  return new Decimal(1 + thresholds)
     .mul(new Decimal(rules.economy.rewindRewardBonus).mul(level(state.meta.upgrades, 'rewind_acceleration')).plus(1))
 }
 
-export function advance(state: GameState, elapsedMs: number, rules = defaultRules): Transition {
-  if (state.phase !== 'running' || !Number.isFinite(elapsedMs) || elapsedMs < 0) return unchanged(state)
+export function advance(
+  state: GameState, elapsedMs: number, rules = defaultRules, options: { paused?: boolean } = {},
+): Transition {
+  if (options.paused || state.phase !== 'running' || !Number.isFinite(elapsedMs) || elapsedMs < 0) return unchanged(state)
   const remaining = getRemainingMs(state)
   const consumed = Math.min(remaining, elapsedMs)
   if (consumed === 0 && remaining > 0) return unchanged(state)
-
-  const next = addLight({ ...state, elapsedMs: consumed === remaining ? state.durationMs : state.elapsedMs + consumed },
-    getProductionRate(state, rules).mul(consumed).div(1000), rules)
   if (consumed === remaining) {
-    const fragments = getReward(next, rules)
+    const fragments = getReward(state, rules)
     return {
-      state: { ...next, phase: 'awaitingRestart', meta: { ...next.meta, fragments: next.meta.fragments.plus(fragments) } },
-      events: [{ type: 'runExpired', runId: next.runId, fragments }],
+      state: {
+        ...state, elapsedMs: state.durationMs, phase: 'awaitingRestart',
+        meta: { ...state.meta, fragments: state.meta.fragments.plus(fragments) },
+      },
+      events: [{ type: 'runExpired', runId: state.runId, fragments }],
     }
   }
+  const nextElapsed = state.elapsedMs + consumed
+  const next = { ...state, elapsedMs: nextElapsed, resources: respawnResources(state.resources, nextElapsed) }
   const warningMs = rules.timer.warningMs * (level(state.meta.upgrades, 'foresight') ? 2 : 1)
   const warning = remaining > warningMs && getRemainingMs(next) <= warningMs
   return { state: next, events: warning ? [{ type: 'stormWarning' }] : [] }
+}
+
+export function interact(state: GameState, request: Interaction, rules = defaultRules): Transition {
+  const result = interactWorld(state, request, rules)
+  if (!result) return unchanged(state)
+  const credited = result.kind === 'deposited' ? result.amount : 0
+  return {
+    state: {
+      ...state, player: result.player, resources: result.resources,
+      light: state.light.plus(credited), totalLight: state.totalLight.plus(credited),
+    },
+    events: [{ type: result.kind, entityId: request.entityId, amount: result.amount }],
+  }
 }
 
 export function dispatch(state: GameState, command: Command, rules = defaultRules): Transition {
@@ -147,17 +153,8 @@ export function dispatch(state: GameState, command: Command, rules = defaultRule
   if (state.phase !== 'running' || getRemainingMs(state) === 0) return unchanged(state)
 
   switch (command.type) {
-    case 'collect': {
-      const { economy } = rules
-      const bellows = level(state.upgrades, 'bellows')
-      const combo = bellows > 0 && state.lastCollectMs !== null
-        && state.elapsedMs - state.lastCollectMs <= economy.comboWindowMs + (bellows - 1) * economy.comboExtensionMs
-      const next = addLight({ ...state, lastCollectMs: state.elapsedMs },
-        new Decimal(economy.baseClick).plus(level(state.upgrades, 'ladle'))
-          .mul(new Decimal(economy.clickMultiplier).pow(level(state.meta.upgrades, 'skilled_hands')))
-          .mul(lensMultiplier(state, rules)).mul(combo ? economy.comboMultiplier : 1), rules)
-      return { state: next, events: [{ type: 'collected', amount: next.light.minus(state.light) }] }
-    }
+    case 'interact':
+      return interact(state, command, rules)
     case 'buyUpgrade': {
       if (!Object.hasOwn(rules.runUpgrades, command.id)) return unchanged(state)
       const current = level(state.upgrades, command.id)
@@ -165,13 +162,16 @@ export function dispatch(state: GameState, command: Command, rules = defaultRule
       if (current >= (rule.maxLevel ?? Infinity)) return unchanged(state)
       const price = getUpgradeCost(command.id, current, rules)
       if (state.light.lt(price)) return unchanged(state)
-      const fortification = level(state.meta.upgrades, 'foresight') ? 1 + Number(rules.economy.foresightBonus) : 1
       const durationMs = command.id === 'breakwater'
-        ? Math.min(rules.timer.maxMs, state.durationMs + Math.round(rules.timer.breakwaterMs * fortification))
+        ? Math.min(rules.timer.maxMs, state.durationMs + rules.timer.breakwaterMs)
         : state.durationMs
       if (command.id === 'breakwater' && durationMs === state.durationMs) return unchanged(state)
+      const upgrades = { ...state.upgrades, [command.id]: current + 1 }
       return {
-        state: { ...state, durationMs, light: state.light.minus(price), upgrades: { ...state.upgrades, [command.id]: current + 1 } },
+        state: {
+          ...state, durationMs, light: state.light.minus(price), upgrades,
+          player: { ...state.player, capacity: getBagCapacity({ upgrades, meta: state.meta }, rules) },
+        },
         events: [{ type: 'upgradePurchased', id: command.id }],
       }
     }

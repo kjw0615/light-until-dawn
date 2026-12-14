@@ -1,10 +1,13 @@
 import Decimal from 'decimal.js'
-import { advance, type GameState, type Levels, type Phase, type Transition } from '../core/engine'
+import { type GameState, type Levels, type Phase, type Transition } from '../core/engine'
 import { permanentUpgrades, rules, runUpgrades, type UpgradeRule } from '../data/rules'
+
+import { field } from '../data/field'
+import { canStandAt, createPlayer, createResources, getBagCapacity, type PlayerState, type Resources } from '../core/world'
 
 export const SAVE_KEY = 'light-until-dawn.save'
 export const SAVE_BACKUP_KEY = SAVE_KEY + '.backup'
-export const SCHEMA_VERSION = 1
+export const SCHEMA_VERSION = 2
 
 export interface SaveSnapshot {
   readonly schemaVersion: typeof SCHEMA_VERSION
@@ -55,6 +58,25 @@ function levels<Id extends string>(value: unknown, definitions: Readonly<Record<
 export function migrate(input: unknown): Record<string, unknown> {
   const save = object(input)
   switch (save.schemaVersion) {
+    case 1: {
+      if (save.rulesVersion !== 1) throw new Error('Unsupported legacy rules version')
+      const state = object(save.state)
+      const meta = object(state.meta)
+      const legacy = object(meta.upgrades)
+      const { skilled_hands, first_assistant, ...retained } = legacy
+      const upgrades = levels({ ...retained, strong_legs: skilled_hands ?? 0, prepared_bag: first_assistant ?? 0 }, permanentUpgrades)
+      const breakwater = object(state.upgrades).breakwater
+      const run = levels(breakwater === undefined ? {} : { breakwater }, runUpgrades)
+      const player = createPlayer({ upgrades: run, meta: { upgrades } })
+      return {
+        ...save, schemaVersion: SCHEMA_VERSION, rulesVersion: rules.version,
+        state: {
+          ...state, upgrades: run, meta: { ...meta, upgrades },
+          player: { ...player, capacity: player.capacity.toString(), carriedLight: '0' },
+          resources: createResources(),
+        },
+      }
+    }
     case SCHEMA_VERSION:
       return save
     default:
@@ -77,22 +99,42 @@ export function decode(serialized: string): SaveSnapshot {
   const elapsedMs = milliseconds(raw.elapsedMs, 'elapsed time')
   if (durationMs < rules.timer.baseMs || durationMs > rules.timer.maxMs || elapsedMs > durationMs
     || (phase === 'awaitingRestart') !== (elapsedMs === durationMs)) throw new Error('Invalid timer state')
-  const lastCollectMs = raw.lastCollectMs === null ? null : milliseconds(raw.lastCollectMs, 'last collect time')
-  if (lastCollectMs !== null && lastCollectMs > elapsedMs) throw new Error('Invalid collect time')
   const runId = integer(raw.runId, 'run ID')
   if (runId === 0) throw new Error('Invalid run ID')
-  const meta = object(raw.meta)
+  const metaRaw = object(raw.meta)
+  const meta = { fragments: decimal(metaRaw.fragments), upgrades: levels(metaRaw.upgrades, permanentUpgrades) }
+  const upgrades = levels(raw.upgrades, runUpgrades)
+  const playerRaw = object(raw.player)
+  const { x, z, facing } = playerRaw
+  if (typeof x !== 'number' || typeof z !== 'number' || !canStandAt(x, z)
+    || typeof facing !== 'number' || !Number.isFinite(facing) || Math.abs(facing) > Math.PI) {
+    throw new Error('Invalid player transform')
+  }
+  const capacity = decimal(playerRaw.capacity)
+  const carriedLight = decimal(playerRaw.carriedLight)
+  const lastDepositMs = playerRaw.lastDepositMs === null ? null : milliseconds(playerRaw.lastDepositMs, 'deposit time')
+  if (!capacity.eq(getBagCapacity({ upgrades, meta })) || carriedLight.gt(capacity)
+    || (lastDepositMs !== null && lastDepositMs > elapsedMs)) throw new Error('Invalid player bag')
+  const player: PlayerState = { x, z, facing, capacity, carriedLight, lastDepositMs }
+  const rawResources = object(raw.resources)
+  const resources = Object.fromEntries(field.slots.map(slot => {
+    const rawSlot = object(rawResources[slot.id])
+    const remaining = integer(rawSlot.remaining, 'resource amount')
+    const spawnGeneration = integer(rawSlot.spawnGeneration, 'spawn generation')
+    const readyAtMs = milliseconds(rawSlot.readyAtMs, 'resource cooldown')
+    if (remaining > (slot.kind === 'driftwood' ? slot.amount : 0)
+      || (slot.kind === 'driftwood' && remaining > 0 && readyAtMs !== 0)) throw new Error('Invalid resource state')
+    return [slot.id, { remaining, spawnGeneration, readyAtMs }]
+  })) as Resources
   return {
     schemaVersion: SCHEMA_VERSION,
     rulesVersion,
     revision: integer(save.revision, 'revision'),
     simulatedAtEpochMs: integer(save.simulatedAtEpochMs, 'checkpoint time'),
     state: {
-      phase, runId, elapsedMs, durationMs, lastCollectMs,
+      phase, runId, elapsedMs, durationMs, player, resources, upgrades, meta,
       light: decimal(raw.light),
       totalLight: decimal(raw.totalLight),
-      upgrades: levels(raw.upgrades, runUpgrades),
-      meta: { fragments: decimal(meta.fragments), upgrades: levels(meta.upgrades, permanentUpgrades) },
     },
   }
 }
@@ -101,11 +143,8 @@ export function createSave(state: GameState, simulatedAtEpochMs: number, revisio
   return { schemaVersion: SCHEMA_VERSION, rulesVersion: rules.version, revision, simulatedAtEpochMs, state }
 }
 
-export function settleOffline(snapshot: SaveSnapshot, nowEpochMs: number): Transition & { snapshot: SaveSnapshot } {
-  const now = Math.max(integer(nowEpochMs, 'current time'), snapshot.simulatedAtEpochMs)
-  const result = advance(snapshot.state, now - snapshot.simulatedAtEpochMs)
-  if (now === snapshot.simulatedAtEpochMs && result.state === snapshot.state) return { ...result, snapshot }
-  return { ...result, snapshot: createSave(result.state, now, snapshot.revision + 1) }
+export function settleOffline(snapshot: SaveSnapshot, _nowEpochMs: number): Transition & { snapshot: SaveSnapshot } {
+  return { state: snapshot.state, events: [], snapshot }
 }
 
 function readSave(data: string | null): SaveSnapshot | null {
@@ -126,7 +165,7 @@ export function commitSave(snapshot: SaveSnapshot, storage: SaveStorage = localS
   decode(serialized)
   const previous = storage.getItem(SAVE_KEY)
   const current = readSave(previous) ?? readSave(storage.getItem(SAVE_BACKUP_KEY))
-  if (current && (snapshot.revision < current.revision || snapshot.simulatedAtEpochMs < current.simulatedAtEpochMs)) {
+  if (current && snapshot.revision < current.revision) {
     throw new Error('Cannot overwrite a newer checkpoint')
   }
   if (previous !== null && readSave(previous)) storage.setItem(SAVE_BACKUP_KEY, previous)
